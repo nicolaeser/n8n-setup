@@ -55,6 +55,12 @@ fail() {
   exit 1
 }
 warn() { say "${YELLOW}!${RESET} $*"; }
+# Fails and shows the end of a log, without the noise of n8n's start-up.
+fail_log() {
+  say "${RED}✖${RESET} $1, last lines of $NEW_DIR/$2:"
+  grep -vE '^\s*$|license SDK|Permissions .* are too wide|deprecat' "$2" | tail -n 25 | sed 's/^/    /' >&2
+  exit 1
+}
 STEP=0
 step() {
   STEP=$((STEP + 1))
@@ -310,7 +316,7 @@ $WITH_EXECUTIONS && export_flags+=(--includeExecutionHistoryDataTables=true)
 old_workflows=$(docker run --rm -v "$n8n_home:/home/node/.n8n" "$n8n_image" list:workflow 2>/dev/null | count_workflows)
 docker run --rm -v "$n8n_home:/home/node/.n8n" -v "$PWD/$BACKUP/n8n-export:/export" "$n8n_image" \
   export:entities "${export_flags[@]}" >"$BACKUP/n8n-export.log" 2>&1 \
-  || fail "Export failed, see $BACKUP/n8n-export.log"
+  || fail_log "Export failed" "$BACKUP/n8n-export.log"
 say "  $old_workflows workflows exported"
 
 step "Backing up $OLD_VECTOR (pgvector)"
@@ -391,7 +397,7 @@ pgvector_exec=(docker exec -i -u postgres workflow-pgvector env PGUSER="$vector_
 # The new container already created the superuser and the default database.
 if grep 'ERROR:' "$BACKUP/pgvector-restore.log" \
   | grep -vE "role \"$vector_user\" already exists|database \"$vector_db\" already exists" | grep -q .; then
-  fail "Restore reported errors, see $BACKUP/pgvector-restore.log"
+  fail_log "Restore reported errors" "$BACKUP/pgvector-restore.log"
 fi
 table_counts "${pgvector_exec[@]}" >"$BACKUP/pgvector-counts-new.txt"
 diff "$BACKUP/pgvector-counts-old.txt" "$BACKUP/pgvector-counts-new.txt" >&2 \
@@ -406,9 +412,9 @@ new run --rm --no-deps n8n-init >/dev/null
 # the import is skipped while still exiting with 0.
 new run --rm --no-deps -v "$PWD/$BACKUP/n8n-export:/import" n8n-main \
   import:entities --inputDir=/import --truncateTables=true >"$BACKUP/n8n-import.log" 2>&1 \
-  || fail "Import failed, see $BACKUP/n8n-import.log"
+  || fail_log "Import failed" "$BACKUP/n8n-import.log"
 if grep -qiE 'skipping import|error importing' "$BACKUP/n8n-import.log"; then
-  fail "Import did not run, see $BACKUP/n8n-import.log"
+  fail_log "Import did not run" "$BACKUP/n8n-import.log"
 fi
 say "  done"
 
