@@ -317,6 +317,35 @@ old_workflows=$(docker run --rm -v "$n8n_home:/home/node/.n8n" "$n8n_image" list
 docker run --rm -v "$n8n_home:/home/node/.n8n" -v "$PWD/$BACKUP/n8n-export:/export" "$n8n_image" \
   export:entities "${export_flags[@]}" >"$BACKUP/n8n-export.log" 2>&1 \
   || fail_log "Export failed" "$BACKUP/n8n-export.log"
+# n8n exports join tables such as workflows_tags twice, under the entity name
+# and under the table name, and the import then fails on duplicate keys. Keep
+# only the entity's copy, repacked with n8n's own zip code.
+mapfile -t duplicates < <(sed -n 's/.*Processing table: \([^ ]*\) (\([^)]*\)).*/\1 \2/p' "$BACKUP/n8n-export.log" \
+  | awk '{ n[$1]++; if ($1 == $2) junction[$1] = 1 } END { for (t in n) if (n[t] > 1 && junction[t]) print t }')
+if ((${#duplicates[@]} > 0)); then
+  repack=$(
+    cat <<'EOF'
+const { decompressFolder, compressFolder } = require('/usr/local/lib/node_modules/n8n/dist/utils/compression.util.js');
+const fs = require('fs');
+const dir = '/export/repack';
+(async () => {
+  await decompressFolder('/export/entities.zip', dir);
+  for (const table of process.argv.slice(1)) {
+    for (const file of fs.readdirSync(dir)) {
+      if (file === `${table}.jsonl` || (file.startsWith(`${table}.`) && /^\d+\.jsonl$/.test(file.slice(table.length + 1)))) {
+        fs.rmSync(`${dir}/${file}`);
+        console.log(`dropped duplicate ${file}`);
+      }
+    }
+  }
+  await compressFolder(dir, '/export/entities.zip');
+  fs.rmSync(dir, { recursive: true });
+})().catch((error) => { console.error(error); process.exit(1); });
+EOF
+  )
+  docker run --rm -v "$PWD/$BACKUP/n8n-export:/export" --entrypoint node "$n8n_image" -e "$repack" "${duplicates[@]}" \
+    >>"$BACKUP/n8n-export.log" 2>&1 || fail_log "Could not clean up the export" "$BACKUP/n8n-export.log"
+fi
 say "  $old_workflows workflows exported"
 
 step "Backing up $OLD_VECTOR (pgvector)"
