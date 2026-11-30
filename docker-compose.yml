@@ -1,0 +1,192 @@
+# n8n in queue mode, plus services that workflows can use.
+#
+#   n8n-*       The n8n platform. Workflows must not use these.
+#   workflow-*  Resources for workflows. Use the container name as host in
+#               n8n credentials, e.g. workflow-pgvector:5432.
+#
+# Data lives in ./data/n8n and ./data/workflow.
+# Run ./generate-env.sh to create .env.
+
+# Settings shared by n8n-main and n8n-worker. They must stay identical.
+x-n8n-environment: &n8n-environment
+  GENERIC_TIMEZONE: ${N8N_TIMEZONE}
+  TZ: ${N8N_TIMEZONE}
+  N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY}
+  WEBHOOK_URL: ${N8N_WEBHOOK_URL}
+  DB_TYPE: postgresdb
+  DB_POSTGRESDB_HOST: n8n-postgres
+  DB_POSTGRESDB_PORT: 5432
+  DB_POSTGRESDB_DATABASE: ${N8N_DB_NAME}
+  DB_POSTGRESDB_USER: ${N8N_DB_USER}
+  DB_POSTGRESDB_PASSWORD: ${N8N_DB_PASSWORD}
+  DB_POSTGRESDB_POOL_SIZE: ${N8N_DB_POOL_SIZE}
+  EXECUTIONS_MODE: queue
+  OFFLOAD_MANUAL_EXECUTIONS_TO_WORKERS: "true"
+  QUEUE_BULL_REDIS_HOST: n8n-redis
+  QUEUE_BULL_REDIS_PASSWORD: ${N8N_REDIS_PASSWORD}
+  QUEUE_HEALTH_CHECK_ACTIVE: "true"
+  N8N_RUNNERS_MODE: external
+  N8N_RUNNERS_AUTH_TOKEN: ${N8N_RUNNERS_AUTH_TOKEN}
+  N8N_RUNNERS_BROKER_LISTEN_ADDRESS: 0.0.0.0
+
+# Health checks. None of them needs a password.
+
+# Ready means n8n is up and connected to its database and Redis.
+x-n8n-healthcheck: &n8n-healthcheck
+  test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:5678/healthz/readiness"]
+  interval: 10s
+  timeout: 5s
+  retries: 3
+  start_period: 120s
+  start_interval: 2s
+
+# Checks over TCP, so it fails while the image still initializes the database
+# on its local socket. -U and -d only name the role and database to probe;
+# without them Postgres logs "role does not exist" on every check.
+x-postgres-healthcheck: &postgres-healthcheck
+  test: ["CMD-SHELL", "pg_isready -q -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+  interval: 10s
+  timeout: 5s
+  retries: 3
+  start_period: 60s
+  start_interval: 1s
+
+# Without a password Redis answers NOAUTH, which still proves it is up:
+# redis-cli exits 0 on any reply and 1 when it cannot connect.
+x-redis-healthcheck: &redis-healthcheck
+  test: ["CMD", "redis-cli", "ping"]
+  interval: 10s
+  timeout: 5s
+  retries: 3
+  start_period: 30s
+  start_interval: 1s
+
+x-runner-healthcheck: &runner-healthcheck
+  test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:5680/healthz"]
+  interval: 10s
+  timeout: 5s
+  retries: 3
+  start_period: 30s
+  start_interval: 2s
+
+x-n8n-depends-on: &n8n-depends-on
+  n8n-init:
+    condition: service_completed_successfully
+  n8n-postgres:
+    condition: service_healthy
+  n8n-redis:
+    condition: service_healthy
+
+services:
+  # ---------------------------------------------------------------- n8n core
+
+  # Gives the n8n user (uid 1000) ownership of its data folder, then exits.
+  n8n-init:
+    image: busybox
+    container_name: n8n-init
+    restart: "no"
+    command: ["chown", "-R", "1000:1000", "/data"]
+    volumes:
+      - ./data/n8n/home:/data
+
+  n8n-postgres:
+    image: postgres:18-alpine
+    container_name: n8n-postgres
+    restart: always
+    environment:
+      POSTGRES_USER: ${N8N_DB_USER}
+      POSTGRES_PASSWORD: ${N8N_DB_PASSWORD}
+      POSTGRES_DB: ${N8N_DB_NAME}
+    volumes:
+      - ./data/n8n/postgres:/var/lib/postgresql
+    healthcheck: *postgres-healthcheck
+
+  n8n-redis:
+    image: redis:8-alpine
+    container_name: n8n-redis
+    restart: always
+    command: ["redis-server", "--requirepass", "${N8N_REDIS_PASSWORD}", "--appendonly", "yes"]
+    volumes:
+      - ./data/n8n/redis:/data
+    healthcheck: *redis-healthcheck
+
+  # Editor, API, webhooks and triggers. Puts executions on the queue.
+  n8n-main:
+    image: docker.n8n.io/n8nio/n8n:${N8N_VERSION}
+    container_name: n8n-main
+    restart: always
+    ports:
+      - 127.0.0.1:5678:5678
+    environment:
+      <<: *n8n-environment
+      N8N_EDITOR_BASE_URL: ${N8N_EDITOR_BASE_URL}
+      N8N_PROXY_HOPS: ${N8N_PROXY_HOPS}
+    volumes:
+      - ./data/n8n/home:/home/node/.n8n
+    healthcheck: *n8n-healthcheck
+    depends_on: *n8n-depends-on
+
+  # Runs the executions from the queue.
+  n8n-worker:
+    image: docker.n8n.io/n8nio/n8n:${N8N_VERSION}
+    container_name: n8n-worker
+    restart: always
+    command: worker
+    environment:
+      <<: *n8n-environment
+    volumes:
+      - ./data/n8n/home:/home/node/.n8n
+    healthcheck: *n8n-healthcheck
+    depends_on: *n8n-depends-on
+
+  # Task runners execute Code nodes, one per n8n process.
+  n8n-runner-main:
+    image: n8nio/runners:${N8N_VERSION}
+    container_name: n8n-runner-main
+    restart: always
+    environment:
+      TZ: ${N8N_TIMEZONE}
+      N8N_RUNNERS_AUTH_TOKEN: ${N8N_RUNNERS_AUTH_TOKEN}
+      N8N_RUNNERS_TASK_BROKER_URI: http://n8n-main:5679
+    healthcheck: *runner-healthcheck
+    depends_on:
+      n8n-main:
+        condition: service_healthy
+
+  n8n-runner-worker:
+    image: n8nio/runners:${N8N_VERSION}
+    container_name: n8n-runner-worker
+    restart: always
+    environment:
+      TZ: ${N8N_TIMEZONE}
+      N8N_RUNNERS_AUTH_TOKEN: ${N8N_RUNNERS_AUTH_TOKEN}
+      N8N_RUNNERS_TASK_BROKER_URI: http://n8n-worker:5679
+    healthcheck: *runner-healthcheck
+    depends_on:
+      n8n-worker:
+        condition: service_healthy
+
+  # ------------------------------------------------------- workflow services
+
+  # Postgres with pgvector, for embeddings and other workflow data.
+  workflow-pgvector:
+    image: pgvector/pgvector:pg18
+    container_name: workflow-pgvector
+    restart: always
+    environment:
+      POSTGRES_USER: ${WORKFLOW_PGVECTOR_USER}
+      POSTGRES_PASSWORD: ${WORKFLOW_PGVECTOR_PASSWORD}
+      POSTGRES_DB: ${WORKFLOW_PGVECTOR_DB}
+    volumes:
+      - ./data/workflow/pgvector:/var/lib/postgresql
+    healthcheck: *postgres-healthcheck
+
+  # Redis for caches, locks and shared state in workflows.
+  workflow-redis:
+    image: redis:8-alpine
+    container_name: workflow-redis
+    restart: always
+    command: ["redis-server", "--requirepass", "${WORKFLOW_REDIS_PASSWORD}", "--appendonly", "yes"]
+    volumes:
+      - ./data/workflow/redis:/data
+    healthcheck: *redis-healthcheck
