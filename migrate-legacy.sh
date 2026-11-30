@@ -15,15 +15,20 @@ OLD_N8N=${OLD_N8N_SERVICE:-n8n}
 OLD_VECTOR=${OLD_VECTOR_SERVICE:-vectordb}
 OLD_KEYDB=${OLD_KEYDB_SERVICE:-keydb}
 WITH_EXECUTIONS=false
+SKIP_VECTOR=false
+SKIP_KEYDB=false
 ASSUME_YES=false
 OLD_PATH=""
 
 usage() {
-  printf 'Usage: migrate-legacy.sh [--with-executions] [--yes] <folder of the old install>\n\n'
+  printf 'Usage: migrate-legacy.sh [options] <folder of the old install>\n\n'
   printf '  --with-executions  also move the execution history (can be large)\n'
+  printf '  --no-vectordb      do not migrate pgvector, even if the old stack has it\n'
+  printf '  --no-keydb         do not migrate KeyDB, even if the old stack has it\n'
   printf '  --yes              do not ask for confirmation\n\n'
   printf 'The old services are expected to be called %s, %s and %s;\n' "$OLD_N8N" "$OLD_VECTOR" "$OLD_KEYDB"
   printf 'set OLD_N8N_SERVICE, OLD_VECTOR_SERVICE or OLD_KEYDB_SERVICE if they differ.\n'
+  printf 'Only n8n is required; a missing pgvector or KeyDB service is skipped.\n'
   printf 'N8N_SETUP_SOURCE sets where the new stack comes from (URL or folder),\n'
   printf 'default %s.\n' "$SOURCE"
 }
@@ -31,6 +36,8 @@ usage() {
 for arg in "$@"; do
   case "$arg" in
     --with-executions) WITH_EXECUTIONS=true ;;
+    --no-vectordb) SKIP_VECTOR=true ;;
+    --no-keydb) SKIP_KEYDB=true ;;
     -y | --yes) ASSUME_YES=true ;;
     -h | --help) usage; exit 0 ;;
     -*) printf 'Unknown option: %s\n' "$arg" >&2; exit 64 ;;
@@ -149,19 +156,38 @@ for name in $(docker compose -f "$STAGE/docker-compose.yml" config 2>/dev/null |
 done
 
 step "Reading the old stack ($OLD_FILE)"
-n8n_id=$(running_container "$OLD_N8N")
-vector_id=$(running_container "$OLD_VECTOR")
-keydb_id=$(running_container "$OLD_KEYDB")
-if [[ -z $n8n_id || -z $vector_id || -z $keydb_id ]]; then
+# pgvector and KeyDB are optional: without them, workflow-pgvector and
+# workflow-redis simply start empty.
+old_services=$(old config --services 2>/dev/null) || fail "Could not read $OLD_FILE"
+grep -qx "$OLD_N8N" <<<"$old_services" || fail "The old stack has no service '$OLD_N8N'. Set OLD_N8N_SERVICE."
+HAS_VECTOR=false HAS_KEYDB=false
+vector_note="none ($OLD_VECTOR)" keydb_note="none ($OLD_KEYDB)"
+if grep -qx "$OLD_VECTOR" <<<"$old_services"; then
+  if $SKIP_VECTOR; then vector_note="skipped (--no-vectordb), its data is left as it is"; else HAS_VECTOR=true; fi
+fi
+if grep -qx "$OLD_KEYDB" <<<"$old_services"; then
+  if $SKIP_KEYDB; then keydb_note="skipped (--no-keydb), its data is left as it is"; else HAS_KEYDB=true; fi
+fi
+read_containers() {
+  n8n_id=$(running_container "$OLD_N8N")
+  vector_id="" keydb_id=""
+  if $HAS_VECTOR; then vector_id=$(running_container "$OLD_VECTOR"); fi
+  if $HAS_KEYDB; then keydb_id=$(running_container "$OLD_KEYDB"); fi
+}
+all_running() { [[ -n $n8n_id ]] && { ! $HAS_VECTOR || [[ -n $vector_id ]]; } && { ! $HAS_KEYDB || [[ -n $keydb_id ]]; }; }
+read_containers
+if ! all_running; then
   say "  not running, starting it"
   old up -d >/dev/null 2>&1 || fail "Could not start the old stack: docker compose -f $OLD_FILE up -d"
-  n8n_id=$(running_container "$OLD_N8N")
-  vector_id=$(running_container "$OLD_VECTOR")
-  keydb_id=$(running_container "$OLD_KEYDB")
+  read_containers
 fi
-[[ -n $n8n_id ]] || fail "The old stack has no running service '$OLD_N8N'. Set OLD_N8N_SERVICE."
-[[ -n $vector_id ]] || fail "The old stack has no running service '$OLD_VECTOR'. Set OLD_VECTOR_SERVICE."
-[[ -n $keydb_id ]] || fail "The old stack has no running service '$OLD_KEYDB'. Set OLD_KEYDB_SERVICE."
+[[ -n $n8n_id ]] || fail "The old service '$OLD_N8N' does not stay up. Check: docker compose -f $OLD_FILE logs $OLD_N8N"
+if $HAS_VECTOR && [[ -z $vector_id ]]; then
+  fail "The old service '$OLD_VECTOR' does not stay up. Check: docker compose -f $OLD_FILE logs $OLD_VECTOR"
+fi
+if $HAS_KEYDB && [[ -z $keydb_id ]]; then
+  fail "The old service '$OLD_KEYDB' does not stay up. Check: docker compose -f $OLD_FILE logs $OLD_KEYDB"
+fi
 
 # A freshly started n8n may still be migrating its database; stopping it then
 # would leave SQLite half migrated.
@@ -208,42 +234,75 @@ timezone=$(env_of "$n8n_id" GENERIC_TIMEZONE)
 proxy_hops=$(env_of "$n8n_id" N8N_PROXY_HOPS)
 allow_external=$(env_of "$n8n_id" NODE_FUNCTION_ALLOW_EXTERNAL)
 
-vector_user=$(env_of "$vector_id" POSTGRES_USER)
-vector_user=${vector_user:-postgres}
-vector_password=$(env_of "$vector_id" POSTGRES_PASSWORD)
-vector_db=$(env_of "$vector_id" POSTGRES_DB)
-vector_db=${vector_db:-$vector_user}
-vector_exec=(docker exec -i -u postgres "$vector_id" env PGUSER="$vector_user")
+vector_user="" vector_password="" vector_db="" vector_data=""
+if $HAS_VECTOR; then
+  vector_user=$(env_of "$vector_id" POSTGRES_USER)
+  vector_user=${vector_user:-postgres}
+  vector_password=$(env_of "$vector_id" POSTGRES_PASSWORD)
+  vector_db=$(env_of "$vector_id" POSTGRES_DB)
+  vector_db=${vector_db:-$vector_user}
+  vector_exec=(docker exec -i -u postgres "$vector_id" env PGUSER="$vector_user")
+  vector_data=$(mount_of "$vector_id" /var/lib/postgresql/data)
+fi
 
-keydb_password=$(docker inspect -f '{{range .Config.Cmd}}{{println .}}{{end}}' "$keydb_id" | sed -n '/^--requirepass$/{n;p;}' | tail -n 1)
-keydb_cli_bin=$(docker exec "$keydb_id" sh -c 'command -v keydb-cli || command -v redis-cli') \
-  || fail "Neither keydb-cli nor redis-cli exists in the old $OLD_KEYDB container."
-keydb_cli() {
-  if [[ -n $keydb_password ]]; then
-    docker exec -e REDISCLI_AUTH="$keydb_password" "$keydb_id" "$keydb_cli_bin" "$@"
-  else
-    docker exec "$keydb_id" "$keydb_cli_bin" "$@"
-  fi
-}
-keydb_dir=$(keydb_cli config get dir | sed -n 2p | tr -d '\r')
-keydb_file=$(keydb_cli config get dbfilename | sed -n 2p | tr -d '\r')
-keydb_rdb=${keydb_dir:-/data}/${keydb_file:-dump.rdb}
-keydb_volume=$(mount_of "$keydb_id" "${keydb_dir:-/data}")
-vector_data=$(mount_of "$vector_id" /var/lib/postgresql/data)
+keydb_password="" keydb_volume=""
+if $HAS_KEYDB; then
+  keydb_password=$(docker inspect -f '{{range .Config.Cmd}}{{println .}}{{end}}' "$keydb_id" | sed -n '/^--requirepass$/{n;p;}' | tail -n 1)
+  keydb_cli_bin=$(docker exec "$keydb_id" sh -c 'command -v keydb-cli || command -v redis-cli') \
+    || fail "Neither keydb-cli nor redis-cli exists in the old $OLD_KEYDB container."
+  keydb_cli() {
+    if [[ -n $keydb_password ]]; then
+      docker exec -e REDISCLI_AUTH="$keydb_password" "$keydb_id" "$keydb_cli_bin" "$@"
+    else
+      docker exec "$keydb_id" "$keydb_cli_bin" "$@"
+    fi
+  }
+  keydb_dir=$(keydb_cli config get dir | sed -n 2p | tr -d '\r')
+  keydb_file=$(keydb_cli config get dbfilename | sed -n 2p | tr -d '\r')
+  keydb_rdb=${keydb_dir:-/data}/${keydb_file:-dump.rdb}
+  keydb_volume=$(mount_of "$keydb_id" "${keydb_dir:-/data}")
+fi
 
 say "  n8n:        $n8n_version on SQLite, data in ${BOLD}$n8n_home${RESET}"
 say "  public URL: $webhook_url"
-say "  pgvector:   $(docker exec "$vector_id" postgres --version | tr -d '\r'), data in ${BOLD}${vector_data:-container}${RESET}"
-say "  KeyDB:      $keydb_rdb, data in ${BOLD}${keydb_volume:-container}${RESET}"
+if $HAS_VECTOR; then
+  say "  pgvector:   $(docker exec "$vector_id" postgres --version | tr -d '\r'), data in ${BOLD}${vector_data:-container}${RESET}"
+else
+  say "  pgvector:   ${DIM}$vector_note; workflow-pgvector starts empty${RESET}"
+fi
+if $HAS_KEYDB; then
+  say "  KeyDB:      $keydb_rdb, data in ${BOLD}${keydb_volume:-container}${RESET}"
+else
+  say "  KeyDB:      ${DIM}$keydb_note; workflow-redis starts empty${RESET}"
+fi
+
+backups=() restores=() old_data=("$n8n_home")
+if $HAS_VECTOR; then
+  backups+=(pgvector) restores+=("pgvector into Postgres 18")
+  [[ -n $vector_data ]] && old_data+=("$vector_data")
+fi
+if $HAS_KEYDB; then
+  backups+=(KeyDB) restores+=("KeyDB into Redis 8")
+  [[ -n $keydb_volume ]] && old_data+=("$keydb_volume")
+fi
+join() { local IFS=$1; shift; printf '%s' "$*"; }
 
 say ""
 say "${BOLD}Plan${RESET}"
-say "  1. Stop the old n8n, export its database and back up pgvector and KeyDB"
+if ((${#backups[@]} > 0)); then
+  say "  1. Stop the old n8n, export its database and back up $(join / "${backups[@]}")"
+else
+  say "  1. Stop the old n8n and export its database"
+fi
 say "  2. Remove the old containers"
 say "  3. Build the new stack in $NEW_DIR with n8n $n8n_version on Postgres 18 and the same encryption key"
-say "  4. Restore pgvector into Postgres 18 and KeyDB into Redis 8, then compare the contents"
+if ((${#restores[@]} > 0)); then
+  say "  4. Import n8n, restore $(join , "${restores[@]}" | sed 's/,/ and /g'), then compare the contents"
+else
+  say "  4. Import n8n into Postgres, then compare the contents"
+fi
 say "  5. ${RED}Destroy${RESET} the old data once everything matches:"
-say "     $n8n_home, ${keydb_volume:-(no KeyDB volume)}, ${vector_data:-(no pgvector folder)}"
+say "     $(join , "${old_data[@]}" | sed 's/,/, /g')"
 say "  6. Move the new stack to $OLD_DIR and start it there"
 say "${DIM}n8n is offline from step 1 until the end, usually a few minutes.${RESET}"
 say "${DIM}If steps 1 to 4 fail, the new stack is removed and the old one started again.${RESET}"
@@ -348,26 +407,29 @@ EOF
 fi
 say "  $old_workflows workflows exported"
 
-step "Backing up $OLD_VECTOR (pgvector)"
-"${vector_exec[@]}" pg_dumpall >"$BACKUP/pgvector.sql"
-table_counts "${vector_exec[@]}" >"$BACKUP/pgvector-counts-old.txt"
-say "  $(wc -l <"$BACKUP/pgvector-counts-old.txt" | tr -d ' ') tables dumped"
+if $HAS_VECTOR; then
+  step "Backing up $OLD_VECTOR (pgvector)"
+  "${vector_exec[@]}" pg_dumpall >"$BACKUP/pgvector.sql"
+  table_counts "${vector_exec[@]}" >"$BACKUP/pgvector-counts-old.txt"
+  say "  $(wc -l <"$BACKUP/pgvector-counts-old.txt" | tr -d ' ') tables dumped"
+fi
 
-step "Backing up $OLD_KEYDB (KeyDB)"
-keydb_cli save >/dev/null
-keydb_cli info keyspace | keyspace >"$BACKUP/keydb-keyspace-old.txt"
-docker cp -q "$keydb_id:$keydb_rdb" "$BACKUP/keydb.rdb"
-say "  $(paste -sd ' ' "$BACKUP/keydb-keyspace-old.txt")"
+if $HAS_KEYDB; then
+  step "Backing up $OLD_KEYDB (KeyDB)"
+  keydb_cli save >/dev/null
+  keydb_cli info keyspace | keyspace >"$BACKUP/keydb-keyspace-old.txt"
+  docker cp -q "$keydb_id:$keydb_rdb" "$BACKUP/keydb.rdb"
+  say "  $(paste -sd ' ' "$BACKUP/keydb-keyspace-old.txt")"
+fi
 
 step "Removing the old containers"
 old down
 
 step "Creating $NEW_DIR/data"
 NEW_CREATED=true
-mkdir -p data/n8n/home data/workflow/redis
+mkdir -p data/n8n/home
 docker run --rm -v "$n8n_home:/from:ro" -v "$PWD/data/n8n/home:/to" busybox \
   sh -c 'cp -a /from/. /to/ && rm -f /to/database.sqlite /to/database.sqlite-*'
-cp "$BACKUP/keydb.rdb" data/workflow/redis/dump.rdb
 say "  n8n files copied, SQLite database left behind in the old volume"
 
 step "Writing .env"
@@ -376,62 +438,68 @@ env_args=(
   N8N_WEBHOOK_URL="$webhook_url"
   N8N_EDITOR_BASE_URL="$editor_url"
   N8N_ENCRYPTION_KEY="$encryption_key"
-  WORKFLOW_PGVECTOR_USER="$vector_user"
-  WORKFLOW_PGVECTOR_PASSWORD="$vector_password"
-  WORKFLOW_PGVECTOR_DB="$vector_db"
 )
+if $HAS_VECTOR; then
+  env_args+=(WORKFLOW_PGVECTOR_USER="$vector_user" WORKFLOW_PGVECTOR_PASSWORD="$vector_password" WORKFLOW_PGVECTOR_DB="$vector_db")
+fi
 [[ -n $timezone ]] && env_args+=(N8N_TIMEZONE="$timezone")
 [[ -n $proxy_hops ]] && env_args+=(N8N_PROXY_HOPS="$proxy_hops")
 [[ -n $keydb_password ]] && env_args+=(WORKFLOW_REDIS_PASSWORD="$keydb_password")
 env "${env_args[@]}" ./generate-env.sh --yes
 
-# Redis ignores dump.rdb when it starts with AOF on and no AOF exists, and then
-# overwrites it. So load it with AOF off, switch AOF on and let it write the AOF.
-step "Loading KeyDB data into Redis 8"
-docker run -d --name n8n-migrate-redis -v "$PWD/data/workflow/redis:/data" redis:8-alpine \
-  redis-server --appendonly no >/dev/null
-for _ in $(seq 1 60); do
-  docker exec n8n-migrate-redis redis-cli ping 2>/dev/null | grep -q PONG && break
-  sleep 1
-done
-docker exec n8n-migrate-redis redis-cli info keyspace | keyspace >"$BACKUP/redis-keyspace-new.txt"
-docker exec n8n-migrate-redis redis-cli config set appendonly yes >/dev/null
-aof_ready=false
-for _ in $(seq 1 300); do
-  persistence=$(docker exec n8n-migrate-redis redis-cli info persistence | tr -d '\r')
-  if grep -q '^aof_enabled:1' <<<"$persistence" && grep -q '^aof_rewrite_in_progress:0' <<<"$persistence" \
-    && grep -q '^aof_rewrite_scheduled:0' <<<"$persistence"; then
-    aof_ready=true
-    break
+if $HAS_KEYDB; then
+  # Redis ignores dump.rdb when it starts with AOF on and no AOF exists, and then
+  # overwrites it. So load it with AOF off, switch AOF on and let it write the AOF.
+  step "Loading KeyDB data into Redis 8"
+  mkdir -p data/workflow/redis
+  cp "$BACKUP/keydb.rdb" data/workflow/redis/dump.rdb
+  docker run -d --name n8n-migrate-redis -v "$PWD/data/workflow/redis:/data" redis:8-alpine \
+    redis-server --appendonly no >/dev/null
+  for _ in $(seq 1 60); do
+    docker exec n8n-migrate-redis redis-cli ping 2>/dev/null | grep -q PONG && break
+    sleep 1
+  done
+  docker exec n8n-migrate-redis redis-cli info keyspace | keyspace >"$BACKUP/redis-keyspace-new.txt"
+  docker exec n8n-migrate-redis redis-cli config set appendonly yes >/dev/null
+  aof_ready=false
+  for _ in $(seq 1 300); do
+    persistence=$(docker exec n8n-migrate-redis redis-cli info persistence | tr -d '\r')
+    if grep -q '^aof_enabled:1' <<<"$persistence" && grep -q '^aof_rewrite_in_progress:0' <<<"$persistence" \
+      && grep -q '^aof_rewrite_scheduled:0' <<<"$persistence"; then
+      aof_ready=true
+      break
+    fi
+    sleep 1
+  done
+  $aof_ready || fail "Redis did not finish writing its AOF."
+  docker exec n8n-migrate-redis redis-cli shutdown >/dev/null 2>&1 || true
+  docker rm -f n8n-migrate-redis >/dev/null
+  if diff -q "$BACKUP/keydb-keyspace-old.txt" "$BACKUP/redis-keyspace-new.txt" >/dev/null; then
+    say "  ${GREEN}✔${RESET} $(paste -sd ' ' "$BACKUP/redis-keyspace-new.txt")"
+  else
+    warn "Key counts differ (keys with a TTL may have expired in between):"
+    say "  KeyDB:   $(paste -sd ' ' "$BACKUP/keydb-keyspace-old.txt")"
+    say "  Redis 8: $(paste -sd ' ' "$BACKUP/redis-keyspace-new.txt")"
   fi
-  sleep 1
-done
-$aof_ready || fail "Redis did not finish writing its AOF."
-docker exec n8n-migrate-redis redis-cli shutdown >/dev/null 2>&1 || true
-docker rm -f n8n-migrate-redis >/dev/null
-if diff -q "$BACKUP/keydb-keyspace-old.txt" "$BACKUP/redis-keyspace-new.txt" >/dev/null; then
-  say "  ${GREEN}✔${RESET} $(paste -sd ' ' "$BACKUP/redis-keyspace-new.txt")"
-else
-  warn "Key counts differ (keys with a TTL may have expired in between):"
-  say "  KeyDB:   $(paste -sd ' ' "$BACKUP/keydb-keyspace-old.txt")"
-  say "  Redis 8: $(paste -sd ' ' "$BACKUP/redis-keyspace-new.txt")"
 fi
 
 step "Starting the databases"
 new up -d --wait --wait-timeout 180 n8n-postgres n8n-redis workflow-pgvector workflow-redis
 
-step "Restoring pgvector into Postgres 18"
-pgvector_exec=(docker exec -i -u postgres workflow-pgvector env PGUSER="$vector_user")
-"${pgvector_exec[@]}" psql -X -q -d postgres <"$BACKUP/pgvector.sql" >"$BACKUP/pgvector-restore.log" 2>&1 || true
-# The new container already created the superuser and the default database.
-if grep 'ERROR:' "$BACKUP/pgvector-restore.log" \
-  | grep -vE "role \"$vector_user\" already exists|database \"$vector_db\" already exists" | grep -q .; then
-  fail_log "Restore reported errors" "$BACKUP/pgvector-restore.log"
+if $HAS_VECTOR; then
+  step "Restoring pgvector into Postgres 18"
+  pgvector_exec=(docker exec -i -u postgres workflow-pgvector env PGUSER="$vector_user")
+  "${pgvector_exec[@]}" psql -X -q -d postgres <"$BACKUP/pgvector.sql" >"$BACKUP/pgvector-restore.log" 2>&1 || true
+  # The new container already created the superuser and the default database.
+  if grep 'ERROR:' "$BACKUP/pgvector-restore.log" \
+    | grep -vE "role \"$vector_user\" already exists|database \"$vector_db\" already exists" | grep -q .; then
+    fail_log "Restore reported errors" "$BACKUP/pgvector-restore.log"
+  fi
+  table_counts "${pgvector_exec[@]}" >"$BACKUP/pgvector-counts-new.txt"
+  diff "$BACKUP/pgvector-counts-old.txt" "$BACKUP/pgvector-counts-new.txt" >&2 \
+    || fail "Row counts differ between PG 16 and PG 18 (diff above)."
+  say "  ${GREEN}✔${RESET} all $(wc -l <"$BACKUP/pgvector-counts-new.txt" | tr -d ' ') tables match row for row"
 fi
-table_counts "${pgvector_exec[@]}" >"$BACKUP/pgvector-counts-new.txt"
-diff "$BACKUP/pgvector-counts-old.txt" "$BACKUP/pgvector-counts-new.txt" >&2 \
-  || fail "Row counts differ between PG 16 and PG 18 (diff above)."
-say "  ${GREEN}✔${RESET} all $(wc -l <"$BACKUP/pgvector-counts-new.txt" | tr -d ' ') tables match row for row"
 
 step "Importing n8n into Postgres"
 new run --rm --no-deps n8n-init >/dev/null
@@ -532,14 +600,16 @@ say ""
 say "${GREEN}✔ Migration complete.${RESET} The stack lives in ${BOLD}$final_dir${RESET}."
 say ""
 say "${BOLD}Still to do${RESET}"
-if [[ -n $credentials ]]; then
-  say "  • In n8n, change the host of these credentials:"
-  say "      $OLD_VECTOR → workflow-pgvector, $OLD_KEYDB → workflow-redis"
+hosts=()
+$HAS_VECTOR && hosts+=("$OLD_VECTOR → workflow-pgvector")
+$HAS_KEYDB && hosts+=("$OLD_KEYDB → workflow-redis")
+if [[ -n $credentials ]] && ((${#hosts[@]} > 0)); then
+  say "  • In n8n, change the host of these credentials ($(join , "${hosts[@]}" | sed 's/,/, /g')):"
   while IFS= read -r line; do say "      - $line"; done <<<"$credentials"
 fi
 say "  • n8n now listens on 127.0.0.1:5678 only. Point the reverse proxy there;"
 say "    a proxy on another machine can no longer reach it."
-say "  • KeyDB's port 6379 is no longer published on the host."
+$HAS_KEYDB && say "  • KeyDB's port 6379 is no longer published on the host."
 if [[ -n $allow_external ]]; then
   say "  • NODE_FUNCTION_ALLOW_EXTERNAL=$allow_external was not carried over. Code nodes now run"
   say "    in the n8nio/runners image; external modules must be installed there."
